@@ -79,6 +79,9 @@ static void registerRoutesIndex(AsyncWebServer &server)
             {"Delete FNAME_BOOTSTRAP",               "/config/delete/file/FNAME_BOOTSTRAP",     "GET",  ""},
             {"Delete FNAME_CONFIGREMOTE",            "/config/delete/file/FNAME_CONFIGREMOTE",  "GET",  ""},
 
+            // ---- SPIFFS ----
+            {"List SPIFFS files",                    "/spiffs/ls",                              "GET",  "name, size, and used/total bytes"},
+
             // ---- Device ----
             {"Device restart",                       "/device/restart",                         "GET",  ""},
 
@@ -299,6 +302,26 @@ static void registerConfigRoutesCommon(AsyncWebServer &server)
         } else {
             request->send(500, "text/plain", "Failed to clear config JSON.");
         } });
+
+    // List all files on SPIFFS (flat filesystem, so walking "/" finds everything)
+    server.on("/spiffs/ls", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+        String out;
+        File root = SPIFFS.open("/");
+        if (!root || !root.isDirectory()) {
+            request->send(500, "text/plain", "Failed to open SPIFFS root");
+            return;
+        }
+        File f = root.openNextFile();
+        while (f) {
+            out += f.name();
+            out += "\t";
+            out += String(f.size());
+            out += " bytes\n";
+            f = root.openNextFile();
+        }
+        out += "\nused: " + String(SPIFFS.usedBytes()) + " / " + String(SPIFFS.totalBytes()) + " bytes\n";
+        request->send(200, "text/plain", out); });
 }
 
 // -------------------------

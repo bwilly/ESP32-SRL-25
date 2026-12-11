@@ -52,6 +52,10 @@ scp firmware.bin bwilly@salt-r420:~/config-repo/esp-config/salt/v4
 
 cp ~/firmware.bin /home/bwilly/config-repo/esp-config/salt
 
+### Or Move Firmware to Natasha
+scp firmware_sep272026.bin natasha-gateway:~/downloads
+firmware_sep272026.bin
+
 ---
 
 ## 4. Remote Config Fetch Behavior
