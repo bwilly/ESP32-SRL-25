@@ -11,6 +11,7 @@
 #include "ConfigLoad.h"
 #include "TemperatureReading.h"
 #include "TemperatureSensor.h"
+#include "MqttPing.h"
 // #include "BootstrapConfig.h"
 
 // ---- Externs from elsewhere in your codebase ----
@@ -42,6 +43,7 @@ extern bool clearConfigJsonCache(fs::FS &fs);
 // OTA scheduling globals
 extern String g_otaUrl;
 extern bool g_otaRequested;
+extern volatile unsigned long g_restartRequestedAt;
 
 // Legacy map still used by /ota/run currently
 extern std::map<std::string, std::string *> paramToVariableMap;
@@ -82,6 +84,9 @@ static void registerRoutesIndex(AsyncWebServer &server)
             // ---- SPIFFS ----
             {"List SPIFFS files",                    "/spiffs/ls",                              "GET",  "name, size, and used/total bytes"},
 
+            // ---- MQTT ----
+            {"Ping MQTT broker",                     "/mqtt/ping",                              "GET",  "ICMP echo + TCP connect to gConfig.mqtt.server:port; shows result page"},
+
             // ---- Device ----
             {"Device restart",                       "/device/restart",                         "GET",  ""},
 
@@ -94,6 +99,7 @@ static void registerRoutesIndex(AsyncWebServer &server)
             {"Prometheus metrics",                   "/metrics",                                "GET",  ""},
             {"Device name",                          "/devicename",                             "GET",  ""},
             {"BSSID",                                "/bssid",                                  "GET",  ""},
+            {"IP address",                           "/ip",                                     "GET",  "station IP (falls back to softAP IP in AP mode)"},
             {"DHT temperature",                      "/temperature",                            "GET",  ""},
             {"CHT temperature",                      "/cht/temperature",                        "GET",  ""},
             {"CHT humidity",                         "/cht/humidity",                           "GET",  ""},
@@ -332,9 +338,27 @@ static void registerDeviceRoutes(AsyncWebServer &server)
 {
     server.on("/device/restart", HTTP_GET, [](AsyncWebServerRequest *request)
               {
-        request->send(200, "text/plain", "Restarting...");
-        delay(300);
-        ESP.restart(); });
+        // Don't block or restart inside the async_tcp handler: the response would never
+        // flush, the browser sees a reset and retries, and the device restarts again.
+        // Schedule it for loop() instead (same pattern as /ota/run).
+        logger.log("Restart: requested via /device/restart; scheduling\n");
+        g_restartRequestedAt = millis() | 1; // never 0, which means "none"
+
+        // replaceState moves the URL to /routes so a browser refresh won't trigger another restart.
+        static const char html[] =
+            "<!doctype html><html><head><meta charset='utf-8'/>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'/>"
+            "<title>Restarting</title>"
+            "<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:16px;}</style>"
+            "<script>history.replaceState(null,'','/routes');</script>"
+            "</head><body>"
+            "<h2>Restart scheduled</h2>"
+            "<p>The device will reboot in a couple of seconds and should be back in about 10-20 seconds.</p>"
+            "<p><a href='/routes'>Back to endpoints</a> (after it comes back up)</p>"
+            "</body></html>";
+        AsyncWebServerResponse *response = request->beginResponse(200, "text/html", html);
+        response->addHeader("Connection", "close");
+        request->send(response); });
 }
 
 // -------------------------
@@ -368,6 +392,97 @@ static void registerOtaRoutes(AsyncWebServer &server, AppConfig &cfg)
         request->send(200, "text/plain", response.c_str()); });
 }
 // -------------------------
+// /mqtt/* endpoints
+// -------------------------
+
+static String htmlEscape(const String &in)
+{
+    String out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); i++)
+    {
+        char c = in[i];
+        if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '&') out += "&amp;";
+        else if (c == '\'') out += "&#39;";
+        else out += c;
+    }
+    return out;
+}
+
+static void registerMqttRoutes(AsyncWebServer &server, AppConfig &cfg)
+{
+    // Kick off a ping of the configured broker, then redirect to the result page.
+    // The check runs in its own task; the handler returns immediately.
+    // exact(): a plain "/mqtt/ping" string matches ^/mqtt/ping(/.*)?$ in ESPAsyncWebServer 3.x,
+    // which would swallow /mqtt/ping/result and redirect it to itself in a loop.
+    server.on(AsyncURIMatcher::exact("/mqtt/ping"), HTTP_GET, [&cfg](AsyncWebServerRequest *request)
+              {
+        String host = String(cfg.mqtt.server.c_str());
+        host.trim();
+        if (host.isEmpty()) {
+            request->send(400, "text/plain", "No MQTT broker configured (gConfig.mqtt.server is empty)");
+            return;
+        }
+        if (hostPingStart(host, static_cast<uint16_t>(cfg.mqtt.port))) {
+            logger.log("MQTT ping: started for " + host + "\n");
+        }
+        // If one is already running, just show its progress.
+        request->redirect("/mqtt/ping/result"); });
+
+    server.on("/mqtt/ping/result", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+        HostPingResult r = hostPingSnapshot();
+        const bool running = (r.state == HostPingResult::Running);
+
+        String html;
+        html.reserve(2048);
+        html += "<!doctype html><html><head><meta charset='utf-8'/>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'/>";
+        if (running) html += "<meta http-equiv='refresh' content='1'/>";
+        html += "<title>MQTT broker ping</title>"
+                "<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:16px;}"
+                "td{padding:4px 12px 4px 0;}.ok{color:#080;font-weight:600}.bad{color:#b00;font-weight:600}</style>"
+                "</head><body><h2>MQTT broker ping</h2>";
+
+        if (r.state == HostPingResult::Idle) {
+            html += "<p>No ping has been run yet.</p>";
+        } else {
+            html += "<table>";
+            html += "<tr><td>Host</td><td>" + htmlEscape(r.host) + ":" + String(r.port) + "</td></tr>";
+            if (r.resolvedIp.length()) html += "<tr><td>Resolved IP</td><td>" + r.resolvedIp + "</td></tr>";
+
+            if (running) {
+                html += "<tr><td>Status</td><td>Running&hellip; (" + String(r.received) + " replies so far)</td></tr>";
+            } else if (r.state == HostPingResult::Error) {
+                html += "<tr><td>Status</td><td class='bad'>Error: " + htmlEscape(r.error) + "</td></tr>";
+            } else {
+                const bool icmpOk = r.received > 0;
+                html += "<tr><td>ICMP</td><td class='" + String(icmpOk ? "ok" : "bad") + "'>" +
+                        String(r.received) + "/" + String(r.transmitted) + " replies</td></tr>";
+                if (icmpOk) {
+                    html += "<tr><td>RTT min/avg/max</td><td>" + String(r.minMs) + " / " + String(r.avgMs) + " / " +
+                            String(r.maxMs) + " ms</td></tr>";
+                }
+                if (r.tcpChecked) {
+                    html += "<tr><td>TCP port " + String(r.port) + "</td><td class='" + String(r.tcpOk ? "ok" : "bad") + "'>" +
+                            (r.tcpOk ? "open (" + String(r.tcpMs) + " ms)" : String("connect failed")) + "</td></tr>";
+                }
+                html += "<tr><td>Finished</td><td>" + String((millis() - r.finishedAtMs) / 1000) + " s ago</td></tr>";
+            }
+            html += "</table>";
+            if (!running && r.state == HostPingResult::Done && r.received == 0 && r.tcpOk) {
+                html += "<p>Note: no ICMP replies but the broker port is open; the host or network likely filters ping.</p>";
+            }
+        }
+
+        html += "<p><a href='/mqtt/ping'>Run again</a> &middot; <a href='/routes'>Back to endpoints</a></p>"
+                "</body></html>";
+        request->send(200, "text/html", html); });
+}
+
+// -------------------------
 // Station-mode UI endpoints
 // -------------------------
 
@@ -393,6 +508,11 @@ static void registerStationUiRoutes(AsyncWebServer &server)
 
     server.on("/bssid", HTTP_GET, [](AsyncWebServerRequest *request)
               { request->send(200, "text/html", WiFi.BSSIDstr()); });
+
+    server.on("/ip", HTTP_GET, [](AsyncWebServerRequest *request)
+              {
+        String ip = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+        request->send(200, "text/plain", ip); });
 
     server.on("/temperature", HTTP_GET, [](AsyncWebServerRequest *request)
               {
@@ -502,6 +622,9 @@ void registerWebRoutesStation(AsyncWebServer &server, AppConfig &cfg)
 
     // 4) /ota/*
     registerOtaRoutes(server, cfg);
+
+    // 5) /mqtt/*
+    registerMqttRoutes(server, cfg);
 }
 
 void registerWebRoutesAp(AsyncWebServer &server, AppConfig &cfg)

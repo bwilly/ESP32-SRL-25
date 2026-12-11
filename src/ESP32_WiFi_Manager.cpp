@@ -144,6 +144,8 @@ static bool firstRun = true;       // New flag to force first publish
 
 volatile bool g_otaRequested = false;
 String g_otaUrl;
+// Deferred restart requested by /device/restart: millis() when requested, 0 = none.
+volatile unsigned long g_restartRequestedAt = 0;
 
 // Config save buffers (reusable, not allocated per-call)
 StaticJsonDocument<APP_CONFIG_JSON_CAPACITY> g_configSaveDoc;
@@ -155,7 +157,7 @@ StaticJsonDocument<APP_CONFIG_JSON_CAPACITY> g_configSaveDoc;
 // String version = String(APP_VERSION) + "::" + APP_COMMIT_HASH + ":: TelnetBridge-removed";
 String version = String(APP_VERSION) + "::" +
                  APP_COMMIT_HASH + "::" +
-                 APP_BUILD_DATE + ":: v4: dec26: spiff ls; wifi hostname reg bugfix; liquid level sensor support";
+                 APP_BUILD_DATE + ":: v4: mqtt-check, cached config fix;spiff ls; wifi hostname reg bugfix; liquid level sensor support";
 
                  // (prev: wifi stability (scan set), sensor subsystem readiness, topic; wifi timers, json-module, OTA fixed, w1, threshold. requires dups of modern shape on remote/ and remote/module for legacy upgrades.)";
 
@@ -1426,6 +1428,19 @@ void loop()
 
   logger.handle();
   logger.flush(SRL_LOGGER_FLUSH_MAX);
+
+  // Checked before the main-interval throttle so it isn't delayed by mainDelayMs.
+  // Deferred restart from /device/restart. Waits briefly so the HTTP response
+  // can be flushed to the browser before the reboot drops the connection.
+  if (g_restartRequestedAt != 0 && millis() - g_restartRequestedAt >= 1500)
+  {
+    g_restartRequestedAt = 0;
+    logger.log("Restart: executing deferred restart requested via /device/restart\n");
+    logger.handle();
+    logger.flush(SRL_LOGGER_FLUSH_MAX);
+    delay(100);
+    ESP.restart();
+  }
 
   if (currentMillis - g_lastMainRunMs < mainIntervalMs)
   {
